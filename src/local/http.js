@@ -106,6 +106,25 @@ const routeDefinitions = [
     },
   },
   {
+    method: 'POST', pattern: shipmentPath + '/regime-activations', acceptsBody: true,
+    handle(gateway, { auth, params: [shipment], body }) {
+      const result = gateway.activateRegime(auth, shipment, body);
+      return [result.replayed ? 200 : 201, result];
+    },
+  },
+  {
+    method: 'GET', pattern: shipmentPath + '/regime-checks',
+    handle(gateway, { auth, params: [shipment] }) {
+      return [200, gateway.regimeChecks(auth, shipment)];
+    },
+  },
+  {
+    method: 'GET', pattern: shipmentPath + '/regime-checks/' + id,
+    handle(gateway, { auth, params: [shipment, site] }) {
+      return [200, gateway.regimeChecks(auth, shipment, site)];
+    },
+  },
+  {
     method: 'POST', pattern: shipmentPath + '/permits', acceptsBody: true,
     handle(gateway, { auth, params: [shipment], body }) {
       const result = gateway.issue(auth, shipment, body);

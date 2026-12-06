@@ -1,30 +1,83 @@
 import { createPublicKey } from 'node:crypto';
 import {
-  base64url, hexDigest, identifier, indexed, integer, list, malformed, Problem, record,
-  selection, sha256, timestamp,
+  base64url, codeText, hexDigest, identifier, indexed, integer, list, malformed, Problem, record,
+  recordAllow, selection, sha256, text, timestamp,
 } from './fields.js';
 
-const capabilities = ['witness', 'issue', 'redeem', 'inspect'];
+const capabilities = ['witness', 'issue', 'redeem', 'inspect', 'regime'];
 const maxLegDurationMs = 31 * 24 * 60 * 60 * 1000;
 const hour = 60 * 60 * 1000;
+
+export const COVERAGE_REQUIREMENTS = [
+  'seal_integrity',
+  'sampling_completeness',
+  'capture_order',
+  'temperature_band',
+  'humidity_band',
+  'gap_window',
+  'excursion_duration',
+  'regime_version',
+];
+
+const standardPattern = /^[A-Za-z0-9][A-Za-z0-9._/: -]{0,63}$/;
+const versionPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+function boundsFields(value, label) {
+  const bounds = {
+    minTemperatureMilliC: integer(value.minTemperatureMilliC, -100_000, 100_000, label + '.minTemperatureMilliC'),
+    maxTemperatureMilliC: integer(value.maxTemperatureMilliC, -100_000, 100_000, label + '.maxTemperatureMilliC'),
+    minHumidityMilliPct: integer(value.minHumidityMilliPct, 0, 100_000, label + '.minHumidityMilliPct'),
+    maxHumidityMilliPct: integer(value.maxHumidityMilliPct, 0, 100_000, label + '.maxHumidityMilliPct'),
+    maxGapMs: integer(value.maxGapMs, 1, maxLegDurationMs, label + '.maxGapMs'),
+  };
+  if (bounds.minTemperatureMilliC > bounds.maxTemperatureMilliC ||
+      bounds.minHumidityMilliPct > bounds.maxHumidityMilliPct) {
+    malformed(label + ' bounds are reversed');
+  }
+  return bounds;
+}
 
 function policyFields(value) {
   record(value, [
     'minTemperatureMilliC', 'maxTemperatureMilliC',
     'minHumidityMilliPct', 'maxHumidityMilliPct', 'maxGapMs',
   ], 'policy');
-  const policy = {
-    minTemperatureMilliC: integer(value.minTemperatureMilliC, -100_000, 100_000, 'minTemperatureMilliC'),
-    maxTemperatureMilliC: integer(value.maxTemperatureMilliC, -100_000, 100_000, 'maxTemperatureMilliC'),
-    minHumidityMilliPct: integer(value.minHumidityMilliPct, 0, 100_000, 'minHumidityMilliPct'),
-    maxHumidityMilliPct: integer(value.maxHumidityMilliPct, 0, 100_000, 'maxHumidityMilliPct'),
-    maxGapMs: integer(value.maxGapMs, 1, maxLegDurationMs, 'maxGapMs'),
-  };
-  if (policy.minTemperatureMilliC > policy.maxTemperatureMilliC ||
-      policy.minHumidityMilliPct > policy.maxHumidityMilliPct) {
-    malformed('policy bounds are reversed');
+  return boundsFields(value, 'policy');
+}
+
+function regimeFields(value) {
+  recordAllow(value, [
+    'id', 'standard', 'version', 'name',
+    'minTemperatureMilliC', 'maxTemperatureMilliC',
+    'minHumidityMilliPct', 'maxHumidityMilliPct',
+    'maxGapMs', 'maxExcursionMs', 'categories', 'segments', 'witnessRequirements',
+  ], [
+    'id', 'standard', 'version', 'name',
+    'minTemperatureMilliC', 'maxTemperatureMilliC',
+    'minHumidityMilliPct', 'maxHumidityMilliPct',
+    'maxGapMs', 'maxExcursionMs', 'categories', 'segments', 'witnessRequirements',
+  ], 'regime');
+  const id = identifier(value.id, 'regime.id');
+  const standard = codeText(value.standard, standardPattern, 'regime.standard');
+  const version = codeText(value.version, versionPattern, 'regime.version');
+  const name = text(value.name, 1, 80, 'regime.name');
+  const rules = boundsFields(value, 'regime');
+  const maxExcursionMs = integer(value.maxExcursionMs, 0, maxLegDurationMs, 'regime.maxExcursionMs');
+  const categories = list(value.categories, 0, 16, 'regime.categories')
+    .map((category) => identifier(category, 'regime.categories'));
+  const segments = list(value.segments, 0, 32, 'regime.segments')
+    .map((segment) => identifier(segment, 'regime.segments'));
+  const witnessRequirements = list(value.witnessRequirements, 0, COVERAGE_REQUIREMENTS.length, 'regime.witnessRequirements')
+    .map((requirement) => selection(requirement, COVERAGE_REQUIREMENTS, 'regime.witnessRequirements'));
+  for (const [label, items] of [['categories', categories], ['segments', segments], ['witnessRequirements', witnessRequirements]]) {
+    if (new Set(items).size !== items.length) {
+      malformed('regime.' + label + ' contains duplicates: ' + id);
+    }
   }
-  return policy;
+  return {
+    id, standard, version, name, ...rules, maxExcursionMs,
+    categories, segments, witnessRequirements,
+  };
 }
 
 function deviceFields(value) {
@@ -86,8 +139,9 @@ function legFields(value, devices, sites) {
 }
 
 function shipmentFields(value, devices, sites) {
-  record(value, ['id', 'policy', 'legs'], 'shipment');
+  recordAllow(value, ['id', 'policy', 'legs'], ['id', 'policy', 'legs', 'category'], 'shipment');
   const id = identifier(value.id, 'shipment.id');
+  const category = value.category === undefined ? 'general' : identifier(value.category, 'shipment.category');
   const policy = policyFields(value.policy);
   const legs = list(value.legs, 1, 32, 'shipment.legs').map((leg) => legFields(leg, devices, sites));
   for (let index = 1; index < legs.length; index++) {
@@ -100,12 +154,14 @@ function shipmentFields(value, devices, sites) {
   const legsById = indexed(legs, (leg) => leg.id, 'shipment legs');
   return {
     id,
+    category,
     policy,
     legs,
     legsById,
     origin: legs[0].from,
     destination: legs.at(-1).to,
     sites: new Set([legs[0].from, ...legs.map((leg) => leg.to)]),
+    siteOrder: [...new Set([legs[0].from, ...legs.map((leg) => leg.to)])],
   };
 }
 
@@ -114,7 +170,10 @@ function byId(items) {
 }
 
 export function readRegistry(config) {
-  record(config, ['version', 'futureSkewMs', 'maxPermitTtlMs', 'sites', 'devices', 'operators', 'shipments'], 'registry');
+  recordAllow(config,
+    ['version', 'futureSkewMs', 'maxPermitTtlMs', 'sites', 'devices', 'operators', 'shipments'],
+    ['version', 'futureSkewMs', 'maxPermitTtlMs', 'sites', 'devices', 'operators', 'shipments', 'regimes'],
+    'registry');
   integer(config.version, 1, 1, 'registry.version');
   const futureSkewMs = integer(config.futureSkewMs, 0, hour, 'futureSkewMs');
   const maxPermitTtlMs = integer(config.maxPermitTtlMs, 1_000, 72 * hour, 'maxPermitTtlMs');
@@ -126,6 +185,10 @@ export function readRegistry(config) {
   const operatorList = list(config.operators, 1, 1024, 'operators').map((value) => operatorFields(value, sites));
   indexed(operatorList, (operator) => operator.id, 'operators');
   const operators = indexed(operatorList, (operator) => operator.tokenHash, 'operator token hashes');
+  const regimeList = config.regimes === undefined
+    ? []
+    : list(config.regimes, 0, 64, 'regimes').map(regimeFields);
+  const regimes = indexed(regimeList, (regime) => regime.id, 'regimes');
   const shipmentList = list(config.shipments, 1, 4096, 'shipments')
     .map((value) => shipmentFields(value, devices, sites));
   const shipments = indexed(shipmentList, (shipment) => shipment.id, 'shipments');
@@ -145,16 +208,36 @@ export function readRegistry(config) {
       }
     }
   }
-  const fingerprint = sha256(JSON.stringify({
+  const fingerprintInput = {
     version: config.version,
     futureSkewMs,
     maxPermitTtlMs,
     sites: [...sites].sort(),
     devices: byId(deviceList).map(({ id, publicKey }) => ({ id, publicKey })),
     operators: byId(operatorList),
-    shipments: byId(shipmentList).map(({ id, policy, legs }) => ({ id, policy, legs })),
-  }));
-  return { futureSkewMs, maxPermitTtlMs, devices, operators, shipments, fingerprint };
+    shipments: byId(shipmentList).map(({ id, category, policy, legs }) => (
+      category === 'general' ? { id, policy, legs } : { id, category, policy, legs }
+    )),
+  };
+  if (regimeList.length > 0) {
+    fingerprintInput.regimes = byId(regimeList).map((regime) => ({
+      id: regime.id,
+      standard: regime.standard,
+      version: regime.version,
+      name: regime.name,
+      minTemperatureMilliC: regime.minTemperatureMilliC,
+      maxTemperatureMilliC: regime.maxTemperatureMilliC,
+      minHumidityMilliPct: regime.minHumidityMilliPct,
+      maxHumidityMilliPct: regime.maxHumidityMilliPct,
+      maxGapMs: regime.maxGapMs,
+      maxExcursionMs: regime.maxExcursionMs,
+      categories: regime.categories,
+      segments: regime.segments,
+      witnessRequirements: regime.witnessRequirements,
+    }));
+  }
+  const fingerprint = sha256(JSON.stringify(fingerprintInput));
+  return { futureSkewMs, maxPermitTtlMs, sites, devices, operators, regimes, shipments, fingerprint };
 }
 
 export function authenticateOperator(registry, header) {

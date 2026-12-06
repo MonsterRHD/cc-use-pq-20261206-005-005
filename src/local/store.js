@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { Problem } from '../wire/fields.js';
-import { SCHEMA, SCHEMA_VERSION } from './schema.js';
+import { MIGRATION_V1_TO_V2, SCHEMA, SCHEMA_VERSION } from './schema.js';
 
 function busy(error) {
   return error?.code === 'ERR_SQLITE_ERROR' && (error.errcode & 255) === 5;
@@ -34,7 +34,10 @@ export class Ledger {
       this.#db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
       return;
     }
-    if (version !== SCHEMA_VERSION) {
+    if (version === 1) {
+      this.#db.exec(MIGRATION_V1_TO_V2);
+      this.#db.exec('PRAGMA user_version = ' + SCHEMA_VERSION);
+    } else if (version !== SCHEMA_VERSION) {
       throw new Error('gateway ledger version is unsupported: ' + version);
     }
     const stored = this.#db.prepare('SELECT fingerprint FROM gateway_registry WHERE slot = 1').get();
@@ -146,11 +149,39 @@ export class Ledger {
 
   saveReview(shipment, leg, review) {
     this.#statement(`
-      INSERT INTO reviews(shipment, leg, request_id, operator, site, seal_digest, decision, note, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO reviews(shipment, leg, request_id, operator, site, seal_digest, decision, note, coverage, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(shipment, leg, review.requestId, review.operator, review.site, review.sealDigest,
-      review.decision, review.note, review.recordedAt);
+      review.decision, review.note, review.coverage ? JSON.stringify(review.coverage) : null, review.recordedAt);
     return this.review(shipment, leg);
+  }
+
+  activationByRequest(shipment, requestId) {
+    return this.#statement('SELECT * FROM regime_activations WHERE shipment = ? AND request_id = ?')
+      .get(shipment, requestId);
+  }
+
+  activationsForSite(shipment, site) {
+    return this.#statement(`
+      SELECT * FROM regime_activations WHERE shipment = ? AND site = ?
+      ORDER BY effective_at ASC, id ASC
+    `).all(shipment, site);
+  }
+
+  activations(shipment) {
+    return this.#statement(`
+      SELECT * FROM regime_activations WHERE shipment = ?
+      ORDER BY site ASC, effective_at ASC, id ASC
+    `).all(shipment);
+  }
+
+  saveActivation(shipment, activation) {
+    this.#statement(`
+      INSERT INTO regime_activations(shipment, request_id, site, regime, operator, effective_at, activated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(shipment, activation.requestId, activation.site, activation.regimeId, activation.operator,
+      activation.effectiveAt, activation.activatedAt);
+    return this.activationByRequest(shipment, activation.requestId);
   }
 
   activePermit(shipment) {
@@ -177,10 +208,12 @@ export class Ledger {
 
   savePermit(shipment, permit) {
     this.#statement(`
-      INSERT INTO permits(id, shipment, issue_request, issued_by, destination, ttl_ms, issued_at, expires_at, proof, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+      INSERT INTO permits(id, shipment, issue_request, issued_by, destination, ttl_ms, issued_at, expires_at, proof, standards, regime_basis, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
     `).run(permit.id, shipment, permit.requestId, permit.issuedBy, permit.destination, permit.ttlMs,
-      permit.issuedAt, permit.expiresAt, JSON.stringify(permit.proof));
+      permit.issuedAt, permit.expiresAt, JSON.stringify(permit.proof),
+      permit.standards ? JSON.stringify(permit.standards) : null,
+      permit.regimeBasis ? JSON.stringify(permit.regimeBasis) : null);
     return this.permit(shipment, permit.id);
   }
 

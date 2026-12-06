@@ -1,7 +1,8 @@
 import { evaluateEvidence } from '../chain/observations.js';
 import { SEAL_SLOT } from '../chain/intake.js';
+import { coverageFields } from '../chain/attestation.js';
 import { authorizeEnvelope, MAX_SAMPLES, parseEnvelope } from '../wire/envelope.js';
-import { hexDigest, identifier, list, malformed, record, sha256, timestamp } from '../wire/fields.js';
+import { hexDigest, identifier, list, malformed, record, recordAllow, sha256, timestamp } from '../wire/fields.js';
 import { readRegistry } from '../wire/registry.js';
 import { captureProof } from './proof.js';
 
@@ -24,7 +25,9 @@ function receiptIssuer(registry, shipment, permit) {
 }
 
 function recordedWitness(registry, leg, view, issuedAt) {
-  record(view, ['requestId', 'operator', 'site', 'sealDigest', 'decision', 'note', 'recordedAt'], 'proof review');
+  recordAllow(view, ['requestId', 'operator', 'site', 'sealDigest', 'decision', 'note', 'recordedAt'],
+    ['requestId', 'operator', 'site', 'sealDigest', 'decision', 'note', 'recordedAt', 'coverage'],
+    'proof review');
   const operatorId = identifier(view.operator, 'proof review.operator');
   const operator = [...registry.operators.values()].find((candidate) => candidate.id === operatorId);
   if (!operator || operator.site !== leg.to || !operator.capabilities.includes('witness') || view.site !== leg.to) {
@@ -38,6 +41,9 @@ function recordedWitness(registry, leg, view, issuedAt) {
       /[\p{Cc}\p{Cs}]/u.test(view.note)) {
     malformed('permit lacks a valid approval for ' + leg.id);
   }
+  const coverage = view.coverage === undefined || view.coverage === null
+    ? null
+    : coverageFields(view.coverage, registry);
   return {
     request_id: identifier(view.requestId, 'proof review.requestId'),
     operator: operatorId,
@@ -45,6 +51,7 @@ function recordedWitness(registry, leg, view, issuedAt) {
     seal_digest: hexDigest(view.sealDigest, 'proof review.sealDigest'),
     decision: view.decision,
     note: view.note,
+    coverage,
     recorded_at: recordedAt,
   };
 }
@@ -78,10 +85,20 @@ function normalizePage(registry, shipment, leg, items, issuedAt) {
 export function verifyHistoricalEvidence(config, bundle) {
   record(bundle, ['permit', 'proof', 'evidence'], 'audit bundle');
   const { permit, proof, evidence } = bundle;
-  record(permit, [
+  recordAllow(permit, [
     'id', 'shipmentId', 'destination', 'issuedBy', 'issuedAt', 'expiresAt',
     'status', 'finalizedAt', 'proofDigest',
+  ], [
+    'id', 'shipmentId', 'destination', 'issuedBy', 'issuedAt', 'expiresAt',
+    'status', 'finalizedAt', 'proofDigest', 'standards',
   ], 'permit');
+  if (permit.standards !== undefined) {
+    list(permit.standards, 0, 8, 'permit.standards');
+    for (const standard of permit.standards) {
+      record(standard, ['kind', 'id', 'standard', 'version', 'rules'], 'permit.standard');
+      identifier(standard.id, 'permit.standard.id');
+    }
+  }
   const registry = readRegistry(config);
   const shipment = registry.shipments.get(identifier(permit.shipmentId, 'permit.shipmentId'));
   if (!shipment) malformed('permit is outside the registry');

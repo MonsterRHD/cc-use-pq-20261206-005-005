@@ -3,9 +3,19 @@ import { assessShipment } from '../chain/observations.js';
 import { conflict, identifier, integer, Problem, record } from '../wire/fields.js';
 import { requireCapability } from '../wire/registry.js';
 import { captureProof } from './proof.js';
+import { captureRegimeBasis, stationRegimeReport } from '../regime/report.js';
 
 function effectiveStatus(row, now) {
   return row.status === 'active' && now >= row.expires_at ? 'expired' : row.status;
+}
+
+function parseJson(value, fallback) {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
 }
 
 export function permitView(row, now) {
@@ -19,6 +29,7 @@ export function permitView(row, now) {
     status: effectiveStatus(row, now),
     finalizedAt: row.finalized_at ?? (now >= row.expires_at ? row.expires_at : null),
     proofDigest: JSON.parse(row.proof).digest,
+    standards: parseJson(row.standards, []),
   };
 }
 
@@ -40,7 +51,7 @@ function expireIfDue(ledger, row, now) {
   return true;
 }
 
-export function issuePermit(ledger, shipment, operator, payload, maxTtlMs, now) {
+export function issuePermit(ledger, registry, shipment, operator, payload, maxTtlMs, now) {
   requireCapability(operator, 'issue', new Set([shipment.origin]));
   record(payload, ['requestId', 'ttlMs'], 'permit issue request');
   const requestId = identifier(payload.requestId, 'permit.requestId');
@@ -51,7 +62,11 @@ export function issuePermit(ledger, shipment, operator, payload, maxTtlMs, now) 
       if (existing.issued_by !== operator.id || existing.ttl_ms !== ttlMs) {
         conflict('issue_request_conflict', 'the request ID is already bound to different issuance details');
       }
-      return { replayed: true, permit: permitView(existing, now) };
+      return {
+        replayed: true,
+        permit: permitView(existing, now),
+        regimeBasis: parseJson(existing.regime_basis, null),
+      };
     }
     if (ledger.redeemedPermit(shipment.id)) {
       conflict('shipment_released', 'the shipment already has a completed redemption');
@@ -66,6 +81,40 @@ export function issuePermit(ledger, shipment, operator, payload, maxTtlMs, now) 
         blockers: assessment.blockers,
       });
     }
+    let regimeBasis = null;
+    let standards = null;
+    if (registry.regimes.size > 0) {
+      const originReport = stationRegimeReport(registry, ledger, shipment, shipment.origin, now);
+      if (originReport.conclusion === 'not_activated') {
+        conflict('regime_not_activated', 'the origin station must activate a responsible regime before issuing', {
+          site: shipment.origin,
+        });
+      }
+      if (originReport.conclusion === 'not_effective') {
+        conflict('regime_not_effective', 'the origin regime activation is not effective at the issue time', {
+          site: shipment.origin,
+          latestEffectiveAt: originReport.activations.at(-1)?.effectiveAt ?? null,
+          at: now,
+        });
+      }
+      if (originReport.conclusion !== 'compliant' && originReport.conclusion !== 'out_of_scope') {
+        conflict('origin_regime_unmet', 'the origin regime does not qualify this shipment on the shared evidence', {
+          report: originReport,
+        });
+      }
+      regimeBasis = captureRegimeBasis(registry, shipment, originReport, now);
+      standards = regimeBasis.standards;
+    } else {
+      standards = [
+        {
+          kind: 'transport_policy',
+          id: 'transport-policy',
+          standard: 'registered-transport-policy',
+          version: '1',
+          rules: { ...shipment.policy },
+        },
+      ];
+    }
     const proof = captureProof(shipment, assessment);
     const permit = ledger.savePermit(shipment.id, {
       id: randomUUID(),
@@ -76,14 +125,18 @@ export function issuePermit(ledger, shipment, operator, payload, maxTtlMs, now) 
       issuedAt: now,
       expiresAt: now + ttlMs,
       proof,
+      standards,
+      regimeBasis,
     });
     ledger.appendAudit(shipment.id, 'permit_issued', operator.id, now, {
       permitId: permit.id,
       requestId,
       destination: shipment.destination,
       proofDigest: proof.digest,
+      regimeId: regimeBasis?.origin?.regime?.id ?? null,
+      standard: regimeBasis?.origin?.regime?.standard ?? null,
     });
-    return { replayed: false, permit: permitView(permit, now) };
+    return { replayed: false, permit: permitView(permit, now), regimeBasis };
   });
 }
 
@@ -107,7 +160,7 @@ export function respondToQuarantine(ledger, shipmentId, legId, code, now) {
   }
 }
 
-export function redeemPermit(ledger, shipment, operator, permitId, payload, now) {
+export function redeemPermit(ledger, registry, shipment, operator, permitId, payload, now) {
   requireCapability(operator, 'redeem', new Set([shipment.destination]));
   record(payload, ['requestId'], 'redemption request');
   const requestId = identifier(payload.requestId, 'redemption.requestId');
@@ -135,12 +188,35 @@ export function redeemPermit(ledger, shipment, operator, permitId, payload, now)
     if (!assessment.eligible || captureProof(shipment, assessment).digest !== JSON.parse(row.proof).digest) {
       conflict('permit_evidence_changed', 'the shipment no longer qualifies on the issued evidence');
     }
+    let destinationReport = null;
+    if (registry.regimes.size > 0) {
+      destinationReport = stationRegimeReport(registry, ledger, shipment, shipment.destination, now);
+      if (destinationReport.conclusion === 'not_activated') {
+        conflict('regime_not_activated', 'the destination station must activate its responsible regime before redemption', {
+          site: shipment.destination,
+        });
+      }
+      if (destinationReport.conclusion === 'not_effective') {
+        conflict('regime_not_effective', 'the destination regime activation is not effective at redemption time', {
+          site: shipment.destination,
+          latestEffectiveAt: destinationReport.activations.at(-1)?.effectiveAt ?? null,
+          at: now,
+        });
+      }
+      if (destinationReport.conclusion !== 'compliant' && destinationReport.conclusion !== 'out_of_scope') {
+        conflict('destination_regime_unmet', 'the destination regime does not admit this shipment on the shared evidence', {
+          report: destinationReport,
+        });
+      }
+    }
     const redemption = ledger.saveRedemption(row.id, requestId, operator, now);
     ledger.finalizePermit(row.id, 'redeemed', now);
     ledger.appendAudit(shipment.id, 'permit_redeemed', operator.id, now, {
       permitId: row.id,
       requestId,
       site: operator.site,
+      regimeId: destinationReport?.regime?.id ?? null,
+      standard: destinationReport?.regime?.standard ?? null,
     });
     return {
       replayed: false,
@@ -154,7 +230,58 @@ export function redeemPermit(ledger, shipment, operator, permitId, payload, now)
   return result;
 }
 
-export function permitProof(ledger, shipment, id, now) {
+export function permitUsability(registry, ledger, shipment, row, now) {
+  const status = effectiveStatus(row, now);
+  const assessment = assessShipment(ledger, shipment);
+  const proofDigest = JSON.parse(row.proof).digest;
+  const basisIntact = assessment.eligible &&
+    captureProof(shipment, assessment).digest === proofDigest;
+  const withinWindow = row.status === 'active' && now < row.expires_at;
+  const conditions = [
+    { code: 'permit_state', ok: status === 'active', status },
+    {
+      code: 'validity_window',
+      ok: withinWindow,
+      issuedAt: row.issued_at,
+      expiresAt: row.expires_at,
+      now,
+      reason: now >= row.expires_at ? 'expired' : null,
+    },
+    { code: 'issued_evidence_basis_intact', ok: basisIntact },
+  ];
+  let destinationReport = null;
+  if (registry.regimes.size > 0) {
+    destinationReport = stationRegimeReport(registry, ledger, shipment, shipment.destination, now);
+    conditions.push({
+      code: 'destination_regime_conditions',
+      ok: destinationReport.conclusion === 'compliant' || destinationReport.conclusion === 'out_of_scope',
+      site: shipment.destination,
+      regimeId: destinationReport.regime?.id ?? null,
+      conclusion: destinationReport.conclusion,
+      issues: destinationReport.issues,
+    });
+  }
+  const regimeOk = registry.regimes.size === 0 ||
+    destinationReport?.conclusion === 'compliant' || destinationReport?.conclusion === 'out_of_scope';
+  return {
+    redeemable: row.status === 'active' && withinWindow && basisIntact && regimeOk,
+    status,
+    checkedAt: now,
+    conditions,
+    destinationReport: destinationReport
+      ? {
+        site: destinationReport.site,
+        activation: destinationReport.activation,
+        regime: destinationReport.regime,
+        conclusion: destinationReport.conclusion,
+        satisfiedSegments: destinationReport.satisfiedSegments,
+        issues: destinationReport.issues,
+      }
+      : null,
+  };
+}
+
+export function permitProof(ledger, registry, shipment, id, now) {
   const row = ledger.permit(shipment.id, id);
   if (!row) {
     throw new Problem(404, 'permit_not_found', 'the shipment permit was not found');
@@ -163,5 +290,7 @@ export function permitProof(ledger, shipment, id, now) {
     permit: permitView(row, now),
     proof: JSON.parse(row.proof),
     redemption: redemptionView(ledger.redemption(id)) ?? null,
+    regimeBasis: parseJson(row.regime_basis, null),
+    usability: permitUsability(registry, ledger, shipment, row, now),
   };
 }

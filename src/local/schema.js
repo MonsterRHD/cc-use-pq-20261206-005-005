@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const SCHEMA = `
 CREATE TABLE gateway_registry (
@@ -39,10 +39,25 @@ CREATE TABLE reviews (
   seal_digest TEXT NOT NULL,
   decision TEXT NOT NULL CHECK (decision IN ('approve', 'hold')),
   note TEXT NOT NULL,
+  coverage TEXT,
   recorded_at INTEGER NOT NULL,
   PRIMARY KEY (shipment, leg),
   FOREIGN KEY (shipment, leg, seal_digest) REFERENCES evidence (shipment, leg, digest)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE regime_activations (
+  id INTEGER PRIMARY KEY,
+  shipment TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  site TEXT NOT NULL,
+  regime TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  effective_at INTEGER NOT NULL,
+  activated_at INTEGER NOT NULL,
+  UNIQUE (shipment, request_id)
+) STRICT;
+
+CREATE INDEX regime_activation_site ON regime_activations (shipment, site, effective_at, id);
 
 CREATE TABLE permits (
   id TEXT PRIMARY KEY,
@@ -54,6 +69,8 @@ CREATE TABLE permits (
   issued_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL CHECK (expires_at > issued_at),
   proof TEXT NOT NULL CHECK (json_valid(proof)),
+  standards TEXT,
+  regime_basis TEXT,
   status TEXT NOT NULL CHECK (status IN ('active', 'redeemed', 'expired', 'revoked')),
   finalized_at INTEGER,
   CONSTRAINT complete_state CHECK ((status = 'active') = (finalized_at IS NULL)),
@@ -82,4 +99,22 @@ CREATE TABLE audit (
 ) STRICT;
 
 CREATE INDEX shipment_audit_order ON audit (shipment, id);
+`;
+
+export const MIGRATION_V1_TO_V2 = `
+ALTER TABLE reviews ADD COLUMN coverage TEXT;
+ALTER TABLE permits ADD COLUMN standards TEXT;
+ALTER TABLE permits ADD COLUMN regime_basis TEXT;
+CREATE TABLE regime_activations (
+  id INTEGER PRIMARY KEY,
+  shipment TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  site TEXT NOT NULL,
+  regime TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  effective_at INTEGER NOT NULL,
+  activated_at INTEGER NOT NULL,
+  UNIQUE (shipment, request_id)
+) STRICT;
+CREATE INDEX regime_activation_site ON regime_activations (shipment, site, effective_at, id);
 `;

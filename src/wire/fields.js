@@ -42,6 +42,32 @@ export function record(value, fields, label) {
   return value;
 }
 
+export function recordAllow(value, required, allowed, label) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    malformed(label + ' must be an object');
+  }
+  const keys = Object.keys(value);
+  if (required.some((key) => !Object.hasOwn(value, key)) || keys.some((key) => !allowed.includes(key))) {
+    malformed(label + ' must contain exactly ' + allowed.join(', '));
+  }
+  return value;
+}
+
+export function text(value, lower, upper, label) {
+  if (typeof value !== 'string' || value.length < lower || value.length > upper ||
+      /[\p{Cc}\p{Cs}]/u.test(value)) {
+    malformed(label + ' must be a ' + lower + '–' + upper + ' character string without control characters');
+  }
+  return value;
+}
+
+export function codeText(value, pattern, label) {
+  if (typeof value !== 'string' || !pattern.test(value)) {
+    malformed(label + ' must match ' + pattern);
+  }
+  return value;
+}
+
 export function list(value, lower, upper, label) {
   if (!Array.isArray(value) || value.length < lower || value.length > upper) {
     malformed(label + ' must contain between ' + lower + ' and ' + upper + ' entries');

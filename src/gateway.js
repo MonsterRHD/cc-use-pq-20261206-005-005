@@ -4,6 +4,8 @@ import { ingestEvidence } from './chain/intake.js';
 import { Ledger } from './local/store.js';
 import { auditPage, canonicalEvidence, readEvidence } from './release/proof.js';
 import { issuePermit, permitProof, permitView, redeemPermit, respondToQuarantine } from './release/permits.js';
+import { activateRegime } from './regime/activation.js';
+import { regimeChecks, stationRegimeReport } from './regime/report.js';
 import { Problem } from './wire/fields.js';
 import { authenticateOperator, readRegistry, requireCapability } from './wire/registry.js';
 
@@ -40,17 +42,28 @@ export function createGateway({ config, database, clock = Date.now }) {
 
     review(header, shipmentId, legId, body) {
       const { shipment, operator } = authorized(header, shipmentId, 'witness');
-      return recordReview(ledger, shipment, legId, operator, body, clock());
+      return recordReview(ledger, shipment, legId, operator, body, clock(), registry);
+    },
+
+    activateRegime(header, shipmentId, body) {
+      const { shipment, operator } = authorized(header, shipmentId, 'regime');
+      return activateRegime(ledger, registry, shipment, operator, body, clock());
+    },
+
+    regimeChecks(header, shipmentId, site) {
+      const { shipment } = authorized(header, shipmentId, 'inspect');
+      const now = clock();
+      return ledger.read(() => regimeChecks(registry, ledger, shipment, site, now));
     },
 
     issue(header, shipmentId, body) {
       const { shipment, operator } = authorized(header, shipmentId, 'issue');
-      return issuePermit(ledger, shipment, operator, body, registry.maxPermitTtlMs, clock());
+      return issuePermit(ledger, registry, shipment, operator, body, registry.maxPermitTtlMs, clock());
     },
 
     redeem(header, shipmentId, permitId, body) {
       const { shipment, operator } = authorized(header, shipmentId, 'redeem');
-      return redeemPermit(ledger, shipment, operator, permitId, body, clock());
+      return redeemPermit(ledger, registry, shipment, operator, permitId, body, clock());
     },
 
     status(header, shipmentId) {
@@ -60,8 +73,25 @@ export function createGateway({ config, database, clock = Date.now }) {
         const assessment = assessShipment(ledger, shipment);
         const released = ledger.redeemedPermit(shipment.id);
         const latest = ledger.latestPermits(shipment.id, 1)[0];
+        const regimeOverview = registry.regimes.size > 0
+          ? {
+              enabled: true,
+              stations: shipment.siteOrder.map((site) => {
+                const report = stationRegimeReport(registry, ledger, shipment, site, now);
+                return {
+                  site,
+                  activated: report.activated,
+                  conclusion: report.conclusion,
+                  regimeId: report.regime?.id ?? null,
+                  standard: report.regime?.standard ?? null,
+                  satisfiedSegments: report.satisfiedSegments,
+                };
+              }),
+            }
+          : { enabled: false, stations: [] };
         return {
           shipmentId,
+          category: shipment.category,
           origin: shipment.origin,
           destination: shipment.destination,
           evidenceEligible: assessment.eligible,
@@ -69,6 +99,7 @@ export function createGateway({ config, database, clock = Date.now }) {
           releaseDisputed: Boolean(released) && !assessment.eligible,
           releasedPermitId: released?.id ?? null,
           latestPermit: latest ? permitView(latest, now) : null,
+          regime: regimeOverview,
           legs: assessment.evaluations.map((evaluation) => ({
             ...evaluation,
             review: reviewView(evaluation.review),
@@ -80,7 +111,7 @@ export function createGateway({ config, database, clock = Date.now }) {
     proof(header, shipmentId, permitId) {
       const { shipment } = authorized(header, shipmentId, 'inspect');
       const now = clock();
-      return ledger.read(() => permitProof(ledger, shipment, permitId, now));
+      return ledger.read(() => permitProof(ledger, registry, shipment, permitId, now));
     },
 
     evidence(header, shipmentId, legId, digest) {
